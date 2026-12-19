@@ -1,5 +1,9 @@
 # QuantumHangar [EOL]
 
+[![Build](https://github.com/SE-Nexus/QuantumHangar/actions/workflows/build.yml/badge.svg?branch=master)](https://github.com/SE-Nexus/QuantumHangar/actions/workflows/build.yml)
+
+Official releases are built and published by [GitHub Actions](.github/workflows/build.yml): the plugin to [torchapi.com](https://torchapi.com) and the HangarMarket mod to the [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=2015575529). See [Build and publish](#build-and-publish).
+
 This plugin is now marked as EOL. No planned additional features are planned, but updates can still occur if I feel like it and of course on keen game updates.
 
 
