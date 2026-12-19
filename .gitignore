@@ -347,3 +347,6 @@ NexusBinaries
 Setup (run before opening plugin).bat
 
 *.ini
+
+# MDK machine-specific settings (CI writes one pointing at the dedicated server)
+*.mdk.local.ini

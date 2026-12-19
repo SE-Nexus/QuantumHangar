@@ -84,16 +84,18 @@ jobs:
           if (-not $msbuild) { throw 'MSBuild not found. Install Visual Studio or Build Tools with the .NET desktop workload.' }
           "path=$msbuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Build plugin
+      # Mal.Mdk2.References finds the game through the SE client's registry entry, which a server without the client
+      # lacks. Its local ini points it at the dedicated server instead.
+      - name: Point MDK at the dedicated server
         run: |
-          & '${{ steps.msbuild.outputs.path }}' Quantumhangar\QuantumHangar.csproj `
-            -restore -p:Configuration=Release -m -nologo -v:m
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = Join-Path $env:GITHUB_WORKSPACE 'TorchBinaries\DedicatedServer64'
+          Set-Content HangarMarket\HangarStoreMod.mdk.local.ini "[mdk]`r`nbinarypath=$bin" -Encoding ascii
 
-      - name: Compile mod scripts
+      # Same build as Visual Studio: the plugin (and its Build\QuantumHangar.zip) and the mod scripts.
+      - name: Build solution
         run: |
-          & '${{ steps.msbuild.outputs.path }}' HangarMarket\HangarStoreMod.csproj `
-            -restore -p:Configuration=Release -m -nologo -v:m
+          & '${{ steps.msbuild.outputs.path }}' QuantumHangar.sln `
+            -restore -p:Configuration=Release "-p:Platform=Any CPU" -m -nologo -v:m
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package plugin

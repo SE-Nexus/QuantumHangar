@@ -64,7 +64,7 @@ Again if you have any questions feel free to pm me or leave issues and requests 
 
 [.github/workflows/build.yml](.github/workflows/build.yml) runs on the self-hosted Windows runner that also builds NexusGlobal. It builds against that runner's Torch and dedicated server (`C:\ci\torch`, installed by the NexusGlobal workflow).
 
-- **Every push to `master`:** builds the plugin (`QuantumHangar_<version>.zip` artifact) and compiles the HangarMarket mod scripts, then stages the Workshop files (`HangarMarket/Data`, `Models`, `Textures`, `metadata.mod`).
+- **Every push to `master`:** builds `QuantumHangar.sln` in Release like Visual Studio does (plugin zip in `Build`, uploaded as `QuantumHangar_<version>.zip`; mod scripts compiled), then stages the Workshop files (`HangarMarket/Data`, `Models`, `Textures`, `metadata.mod`).
 - **To publish:** **Actions → Build → Run workflow** on `master`:
   - **publish_plugin** uploads to torchapi.com. Skipped if the version in `Quantumhangar/manifest.xml` is already there, so bump it first. Tagged `plugin/<version>`.
   - **publish_mod** uploads to [Workshop item 2015575529](https://steamcommunity.com/sharedfiles/filedetails/?id=2015575529) if the mod files changed since the last upload (**force_mod** uploads anyway). Steam ignores uploads with identical files. Tagged `workshop/<date>-<run>`.
