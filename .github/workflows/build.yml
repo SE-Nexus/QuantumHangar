@@ -1,0 +1,323 @@
+name: Build
+
+# No pull_request trigger: this public repo builds on a self-hosted runner, and a pull request from a fork
+# would run its code there.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      publish_plugin:
+        description: Publish the plugin to torchapi.com (master only; skipped if the manifest.xml version is already there)
+        type: boolean
+        default: false
+      publish_mod:
+        description: Publish the HangarMarket mod to the Steam Workshop (master only)
+        type: boolean
+        default: false
+      force_mod:
+        description: Upload the mod even if its files have not changed since the last upload
+        type: boolean
+        default: false
+      changenote:
+        description: Workshop change note (default - the commit list since the last mod upload)
+        type: string
+        default: ''
+
+# Never cancel a run part way: it could stop an upload half done.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Torch and the dedicated server installed by the NexusGlobal Build workflow on the same runner.
+  TORCH_DIR: C:\ci\torch
+  STEAMCMD_DIR: C:\ci\steamcmd-workshop
+
+jobs:
+  # Builds the plugin and compiles the mod scripts against the game DLLs (MDK2 analyzers flag scripts the game's
+  # whitelist would reject), then packages the plugin zip and stages exactly the files that go to the Workshop.
+  build:
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
+
+    outputs:
+      plugin_version: ${{ steps.package.outputs.plugin_version }}
+      plugin_size: ${{ steps.package.outputs.plugin_size }}
+      workshop_id: ${{ steps.stage.outputs.workshop_id }}
+      mod_version: ${{ steps.stage.outputs.mod_version }}
+      mod_size: ${{ steps.stage.outputs.size }}
+      mod_files: ${{ steps.stage.outputs.files }}
+      game_build: ${{ steps.link.outputs.game_build }}
+
+    steps:
+      # The TorchBinaries junction from a previous run points into the Torch install; drop it before checkout cleans the workspace.
+      - name: Remove old Torch junction
+        run: |
+          $j = Join-Path $env:GITHUB_WORKSPACE 'TorchBinaries'
+          if ((Test-Path $j) -and ((Get-Item $j -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { cmd /c rmdir "$j" }
+
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Link Torch binaries
+        id: link
+        run: |
+          if (-not (Test-Path (Join-Path $env:TORCH_DIR 'Torch.dll')) -or -not (Test-Path (Join-Path $env:TORCH_DIR 'DedicatedServer64\Sandbox.Game.dll'))) {
+            throw "No Torch and dedicated server in $env:TORCH_DIR. Run the NexusGlobal Build workflow on this runner first, or change TORCH_DIR."
+          }
+          cmd /c mklink /J TorchBinaries "$env:TORCH_DIR" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the TorchBinaries junction.' }
+          $manifest = Join-Path $env:TORCH_DIR 'steamapps\appmanifest_298740.acf'
+          $build = if ((Test-Path $manifest) -and ((Get-Content $manifest -Raw) -match '"buildid"\s+"(\d+)"')) { $Matches[1] } else { '' }
+          "game_build=$build" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "TorchBinaries -> $env:TORCH_DIR (SE DS build $build)"
+
+      - name: Locate MSBuild
+        id: msbuild
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -prerelease -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $msbuild) { throw 'MSBuild not found. Install Visual Studio or Build Tools with the .NET desktop workload.' }
+          "path=$msbuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build plugin
+        run: |
+          & '${{ steps.msbuild.outputs.path }}' Quantumhangar\QuantumHangar.csproj `
+            -restore -p:Configuration=Release -m -nologo -v:m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile mod scripts
+        run: |
+          & '${{ steps.msbuild.outputs.path }}' HangarMarket\HangarStoreMod.csproj `
+            -restore -p:Configuration=Release -m -nologo -v:m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package plugin
+        id: package
+        run: '& .github\scripts\Package-Plugin.ps1 -RepoRoot $env:GITHUB_WORKSPACE'
+
+      - name: Stage Workshop files
+        id: stage
+        run: '& .github\scripts\Stage-Mod.ps1 -OutDir "$env:RUNNER_TEMP\WorkshopContent"'
+
+      - name: Upload plugin zip
+        uses: actions/upload-artifact@v5
+        with:
+          name: plugin
+          path: Build/QuantumHangar_*.zip
+          if-no-files-found: error
+
+      - name: Upload Workshop files
+        uses: actions/upload-artifact@v5
+        with:
+          name: workshop-content
+          path: ${{ steps.stage.outputs.content_dir }}
+          if-no-files-found: error
+
+      - name: Remove Torch junction
+        if: always()
+        run: |
+          $j = Join-Path $env:GITHUB_WORKSPACE 'TorchBinaries'
+          if ((Test-Path $j) -and ((Get-Item $j -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { cmd /c rmdir "$j" }
+
+  # Manual run of master with "publish_plugin" ticked. The torchapi.com secret lives in the "release" environment.
+  publish-plugin:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_plugin && github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, windows]
+    environment: release
+    timeout-minutes: 10
+    permissions:
+      contents: write # push the plugin tag
+    defaults:
+      run:
+        shell: powershell
+
+    outputs:
+      status: ${{ steps.publish.outputs.status }}
+      message: ${{ steps.publish.outputs.message }}
+      prev_tag: ${{ steps.tag.outputs.prev_tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # tags and history, for the plugin tag
+          sparse-checkout: .github/scripts
+
+      - name: Download plugin zip
+        uses: actions/download-artifact@v5
+        with:
+          name: plugin
+          path: zips
+
+      - name: Publish to torchapi.com
+        id: publish
+        env:
+          TORCH_API_USERNAME: ${{ vars.TORCH_API_USERNAME }}
+          TORCH_API_SECRET: ${{ secrets.TORCH_API_SECRET }}
+          PLUGIN_ZIP: zips/QuantumHangar_${{ needs.build.outputs.plugin_version }}.zip
+        run: '& .github\scripts\Publish-Plugin.ps1 -PluginZip $env:PLUGIN_ZIP -UpdateNote "Automated upload from GitHub Actions ($env:GITHUB_SHA)"'
+
+      # Tags each plugin release as plugin/<version>. The previous tag is where the next changelog starts.
+      - name: Tag plugin
+        id: tag
+        if: always() && steps.publish.outcome != 'skipped'
+        env:
+          VERSION: ${{ needs.build.outputs.plugin_version }}
+          STATUS: ${{ steps.publish.outputs.status }}
+        run: |
+          $ErrorActionPreference = 'Continue' # git writes progress to stderr
+          $new = "plugin/$env:VERSION"
+          $prev = git describe --tags --abbrev=0 --match 'plugin/*' --exclude $new HEAD 2>$null
+          "prev_tag=$prev" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if ($env:STATUS -ne 'uploaded') { Write-Host 'Nothing uploaded, no tag.'; exit 0 }
+          if (git tag -l $new) { Write-Host "Tag $new already exists."; exit 0 }
+          git tag $new $env:GITHUB_SHA
+          git push --quiet origin "refs/tags/$new" 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Could not push tag $new"; exit 0 }
+          Write-Host "Tagged $new"
+
+  # Manual run of master with "publish_mod" ticked. Steam secrets live in the "workshop" environment.
+  publish-mod:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_mod && github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, windows]
+    environment: workshop
+    timeout-minutes: 30
+    permissions:
+      contents: write # push the workshop tag
+    defaults:
+      run:
+        shell: powershell
+
+    outputs:
+      status: ${{ steps.result.outputs.status }}
+      message: ${{ steps.upload.outputs.message }}
+      prev_tag: ${{ steps.changes.outputs.prev_tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # tags and history, for change detection and the change note
+
+      # Compares the mod folder with the commit of the last upload (tag workshop/*).
+      - name: Look for changes
+        id: changes
+        env:
+          FORCE: ${{ inputs.force_mod }}
+          CHANGENOTE: ${{ inputs.changenote }}
+        run: |
+          $ErrorActionPreference = 'Continue' # git writes notices to stderr
+          $prev = git describe --tags --abbrev=0 --match 'workshop/*' HEAD 2>$null
+          "prev_tag=$prev" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $paths = 'HangarMarket/Data', 'HangarMarket/Models', 'HangarMarket/Textures', 'HangarMarket/Audio', 'HangarMarket/metadata.mod'
+          $changed = $true
+          if ($prev) {
+            git diff --quiet $prev HEAD -- @paths 2>$null
+            $changed = $LASTEXITCODE -ne 0
+          }
+          Write-Host "Last upload: $(if ($prev) { $prev } else { 'none' }). Mod files changed: $changed. Force: $env:FORCE"
+          "upload=$(if ($changed -or $env:FORCE -eq 'true') { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Change note: the given text, or the commit subjects since the last upload.
+          $note = $env:CHANGENOTE
+          if (-not $note) {
+            $range = if ($prev) { "$prev..HEAD" } else { 'HEAD' }
+            $subjects = @(git log --no-merges --format=%s -n 20 $range -- @paths 2>$null)
+            $note = if ($subjects) { ($subjects | ForEach-Object { "- $_" }) -join "`n" } else { 'Maintenance update' }
+          }
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\changenote.txt", $note)
+
+      - name: Download Workshop files
+        if: steps.changes.outputs.upload == 'true'
+        uses: actions/download-artifact@v5
+        with:
+          name: workshop-content
+          path: ${{ runner.temp }}\WorkshopContent
+
+      - name: Upload to Steam Workshop
+        id: upload
+        if: steps.changes.outputs.upload == 'true'
+        env:
+          STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
+          STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD }}
+          STEAM_SHARED_SECRET: ${{ secrets.STEAM_SHARED_SECRET }}
+          WORKSHOP_ID: ${{ needs.build.outputs.workshop_id }}
+        run: |
+          & .github\scripts\Publish-Workshop.ps1 -ContentDir "$env:RUNNER_TEMP\WorkshopContent" -ItemId $env:WORKSHOP_ID `
+            -ChangeNote ([IO.File]::ReadAllText("$env:RUNNER_TEMP\changenote.txt")) -SteamCmdDir $env:STEAMCMD_DIR
+
+      - name: Result
+        id: result
+        if: always()
+        env:
+          UPLOAD: ${{ steps.changes.outputs.upload }}
+          OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          $status = if ($env:UPLOAD -eq 'false') { 'unchanged' } elseif ($env:OUTCOME -eq 'success') { 'uploaded' } else { 'failed' }
+          "status=$status" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Workshop: $status"
+
+      # Tags each upload as workshop/<date>-<run>. The next run compares against it and lists commits since it.
+      - name: Tag upload
+        if: steps.upload.outcome == 'success'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tag = "workshop/$((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd'))-$env:GITHUB_RUN_NUMBER"
+          git tag $tag $env:GITHUB_SHA
+          git push --quiet origin "refs/tags/$tag" 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Could not push tag $tag; the next run will upload again."; exit 0 }
+          Write-Host "Tagged $tag"
+
+  # Posts to Discord: publishes and failures always, passing builds when the NOTIFY_BUILDS variable is "true".
+  notify:
+    needs: [build, publish-plugin, publish-mod]
+    if: always()
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # look up which job and step failed
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # commit history for the changelog
+          sparse-checkout: .github/scripts
+
+      - name: Post to Discord
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          NOTIFY_BUILDS: ${{ vars.NOTIFY_BUILDS }}
+          DISCORD_USERNAME: ${{ vars.DISCORD_USERNAME }}
+          DISCORD_AVATAR_URL: ${{ vars.DISCORD_AVATAR_URL }}
+          GITHUB_TOKEN: ${{ github.token }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PLUGIN_RESULT: ${{ needs.publish-plugin.result }}
+          PLUGIN_STATUS: ${{ needs.publish-plugin.outputs.status }}
+          PLUGIN_MESSAGE: ${{ needs.publish-plugin.outputs.message }}
+          PLUGIN_PREV_TAG: ${{ needs.publish-plugin.outputs.prev_tag }}
+          PLUGIN_VERSION: ${{ needs.build.outputs.plugin_version }}
+          PLUGIN_SIZE: ${{ needs.build.outputs.plugin_size }}
+          MOD_RESULT: ${{ needs.publish-mod.result }}
+          MOD_STATUS: ${{ needs.publish-mod.outputs.status }}
+          MOD_MESSAGE: ${{ needs.publish-mod.outputs.message }}
+          MOD_PREV_TAG: ${{ needs.publish-mod.outputs.prev_tag }}
+          WORKSHOP_ID: ${{ needs.build.outputs.workshop_id }}
+          MOD_VERSION: ${{ needs.build.outputs.mod_version }}
+          MOD_SIZE: ${{ needs.build.outputs.mod_size }}
+          MOD_FILES: ${{ needs.build.outputs.mod_files }}
+          GAME_BUILD: ${{ needs.build.outputs.game_build }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: '& .github\scripts\Send-DiscordNotification.ps1'

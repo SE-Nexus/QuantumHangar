@@ -59,3 +59,25 @@ Copying hangars is as simple as copying the folders inside the directory. You ca
 For the Cross-server market: It currently only works as-is on a Single Dedicated PC/Server. I have written it with netcode in mind so for you crazy people who want to do cross boxes... you can, you just need to PM me so we can discuss. That will require an external application to run on your machine.
 
 Again if you have any questions feel free to pm me or leave issues and requests here
+
+## Build and publish
+
+[.github/workflows/build.yml](.github/workflows/build.yml) runs on the self-hosted Windows runner that also builds NexusGlobal. It builds against that runner's Torch and dedicated server (`C:\ci\torch`, installed by the NexusGlobal workflow).
+
+- **Every push to `master`:** builds the plugin (`QuantumHangar_<version>.zip` artifact) and compiles the HangarMarket mod scripts, then stages the Workshop files (`HangarMarket/Data`, `Models`, `Textures`, `metadata.mod`).
+- **To publish:** **Actions → Build → Run workflow** on `master`:
+  - **publish_plugin** uploads to torchapi.com. Skipped if the version in `Quantumhangar/manifest.xml` is already there, so bump it first. Tagged `plugin/<version>`.
+  - **publish_mod** uploads to [Workshop item 2015575529](https://steamcommunity.com/sharedfiles/filedetails/?id=2015575529) if the mod files changed since the last upload (**force_mod** uploads anyway). Steam ignores uploads with identical files. Tagged `workshop/<date>-<run>`.
+
+Pull requests are not built: a fork's code would run on the self-hosted runner.
+
+### Secrets
+
+| Where | Name | Value |
+| --- | --- | --- |
+| Environment `release` | `TORCH_API_SECRET` (secret) | torchapi.com upload secret |
+| Environment `release` | `TORCH_API_USERNAME` (variable) | torchapi.com author name |
+| Environment `workshop` | `STEAM_USERNAME` (secret) | Steam account that owns the Workshop item |
+| Repository | `DISCORD_WEBHOOK_URL` (secret) | Optional, posts publishes and failures |
+
+Restrict both environments to `master`. The Steam login is saved in `C:\ci\steamcmd-workshop` on the runner (shared with NexusSyncMod); see the NexusSyncMod README for the one-time login.
